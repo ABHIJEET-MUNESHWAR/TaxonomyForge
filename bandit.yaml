@@ -1,0 +1,16 @@
+# Bandit configuration for TaxonomyForge.
+#
+# Suppressions live here rather than as scattered inline `# nosec` comments so
+# that every waiver is reviewable in one place, and so adding one requires
+# editing a file that shows up in a diff.
+#
+# B104 hardcoded_bind_all_interfaces
+#   The API process binds 0.0.0.0 by design: it runs inside a container and is
+#   reachable only through the published port or the service mesh. Binding to
+#   127.0.0.1 instead would make the container unreachable from anything but
+#   itself. The value is a default that TF_HOST overrides, so an operator who
+#   wants to narrow it can, without a code change.
+#
+# Nothing else is skipped.
+skips:
+  - B104

@@ -140,9 +140,10 @@ jobs:
 
       # The scan is scoped to the package rather than the repo so B101 (assert)
       # in tests is not reported; the package itself must be assert-free on
-      # runtime paths anyway.
+      # runtime paths anyway. Waivers live in bandit.yaml so they are reviewable
+      # in one place instead of scattered as inline `# nosec` comments.
       - name: Static security scan
-        run: bandit -r taxonomyforge -ll
+        run: bandit -c bandit.yaml -r taxonomyforge -ll
 
   docker:
     name: Image build & live smoke test
@@ -245,10 +246,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # No `cache: pip` here: this job installs no Python packages, and asking
+      # for a cache that is never populated makes the post-job step error out.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       # promtool parses AND type-checks every PromQL expression in alerts.yml,
       # so a typo in a metric name fails here instead of at 3am.
@@ -265,7 +267,14 @@ jobs:
         run: promtool check rules monitoring/alerts.yml
 
       - name: Check the Prometheus config
-        run: promtool check config monitoring/prometheus.yml
+        # prometheus.yml names its rule_files by the absolute path they have
+        # inside the real container, and `check config` verifies those files
+        # exist. Stage the directory there so the check runs against the same
+        # paths production uses rather than a CI-only rewrite of the config.
+        run: |
+          sudo mkdir -p /etc/prometheus
+          sudo cp monitoring/alerts.yml /etc/prometheus/alerts.yml
+          promtool check config monitoring/prometheus.yml
 
       - name: Check Alertmanager config
         # The receiver URLs are environment placeholders; expand them to a valid
