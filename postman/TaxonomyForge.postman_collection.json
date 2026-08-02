@@ -1,0 +1,761 @@
+{
+  "info": {
+    "_postman_id": "6f3f0b1e-2a4c-4c9e-9d1a-taxonomyforge01",
+    "name": "TaxonomyForge",
+    "description": "TaxonomyForge GraphQL API.\n\nThe collection is ordered as a story, not as an index: run it top to bottom against a fresh `docker compose up` and it ingests feedback, induces a taxonomy, inspects it, evolves it with a second induction, proves the ids survived, applies an analyst override, gates and promotes.\n\nEvery request carries `X-Correlation-ID`; the value is echoed in the response header and in every JSON log line the request produced, so a failing call can be traced without guessing.\n\nVariables: `baseUrl` (default http://localhost:8000), `tenantId` (default `demo`, which the API seeds when TF_BOOTSTRAP_DEMO=true), plus `versionId` and `nodeId` which the test scripts capture automatically.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8000", "type": "string" },
+    { "key": "tenantId", "value": "demo", "type": "string" },
+    { "key": "versionId", "value": "", "type": "string" },
+    { "key": "nodeId", "value": "", "type": "string" },
+    { "key": "recordId", "value": "", "type": "string" }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// One correlation id per request, generated client-side so it can be",
+          "// grepped out of the container logs before the response even arrives.",
+          "pm.variables.set('correlationId', 'pm-' + Date.now() + '-' + Math.floor(Math.random() * 1e6));"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Collection-wide invariants. GraphQL answers 200 even for domain",
+          "// failures, so 'no errors array' is the real assertion, not the status.",
+          "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+          "pm.test('correlation id echoed', () => {",
+          "  pm.expect(pm.response.headers.get('X-Correlation-ID')).to.eql(pm.variables.get('correlationId'));",
+          "});"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Probes",
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "X-Correlation-ID", "value": "{{correlationId}}" }],
+            "url": { "raw": "{{baseUrl}}/health", "host": ["{{baseUrl}}"], "path": ["health"] },
+            "description": "Liveness. Answers before any backing store is reachable - the service is designed to boot fully degraded."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status ok', () => pm.expect(pm.response.json().status).to.eql('ok'));",
+                  "pm.test('names itself', () => pm.expect(pm.response.json().service).to.eql('taxonomyforge'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ready",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "X-Correlation-ID", "value": "{{correlationId}}" }],
+            "url": { "raw": "{{baseUrl}}/ready", "host": ["{{baseUrl}}"], "path": ["ready"] },
+            "description": "Readiness. Reports the number of registered mediator handlers, which is the cheapest proof that the container wired itself completely."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('handlers registered', () => pm.expect(pm.response.json().handlers).to.be.above(0));"]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Metrics",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "X-Correlation-ID", "value": "{{correlationId}}" }],
+            "url": { "raw": "{{baseUrl}}/metrics", "host": ["{{baseUrl}}"], "path": ["metrics"] },
+            "description": "Prometheus exposition. Every collector is namespaced `tf_`."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('exposes tf_ metrics', () => pm.expect(pm.response.text()).to.include('tf_requests_total'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1. Ingest",
+      "item": [
+        {
+          "name": "Ingest feedback batch",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Ingest($tenantId: String!, $records: [FeedbackRecordInput!]!) { ingestFeedback(tenantId: $tenantId, records: $records) { tenantId submitted stored duplicates } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"records\":[{\"externalId\":\"pm-1\",\"text\":\"The CSV export fails every time because the report is larger than ten thousand rows.\",\"source\":\"support_ticket\"},{\"externalId\":\"pm-2\",\"text\":\"Exporting to CSV times out whenever I select the full date range.\",\"source\":\"support_ticket\"},{\"externalId\":\"pm-3\",\"text\":\"I was charged twice this month and the invoice shows only one subscription.\",\"source\":\"app_review\"},{\"externalId\":\"pm-4\",\"text\":\"Double charge on my card again, the refund never arrived.\",\"source\":\"app_review\"},{\"externalId\":\"pm-5\",\"text\":\"The app crashes on the login screen since the last update.\",\"source\":\"nps_comment\"},{\"externalId\":\"pm-6\",\"text\":\"Login screen freezes and force closes on startup every single time.\",\"source\":\"nps_comment\"}]}}"
+            },
+            "description": "Idempotent on (tenant, external_id): send this twice and the second call reports every record as a duplicate rather than doubling the corpus."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('no graphql errors', () => pm.expect(body.errors).to.be.undefined);",
+                  "const result = body.data.ingestFeedback;",
+                  "pm.test('all six submitted', () => pm.expect(result.submitted).to.eql(6));",
+                  "pm.test('stored + duplicates accounts for every record', () => {",
+                  "  pm.expect(result.stored + result.duplicates).to.eql(result.submitted);",
+                  "});",
+                  "pm.collectionVariables.set('recordId', 'pm-1');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ingest the same batch again (idempotency)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Ingest($tenantId: String!, $records: [FeedbackRecordInput!]!) { ingestFeedback(tenantId: $tenantId, records: $records) { submitted stored duplicates } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"records\":[{\"externalId\":\"pm-1\",\"text\":\"The CSV export fails every time because the report is larger than ten thousand rows.\",\"source\":\"support_ticket\"}]}}"
+            },
+            "description": "A retried delivery must not corrupt the corpus. This is the guard that makes at-least-once Kafka delivery safe."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const result = pm.response.json().data.ingestFeedback;",
+                  "pm.test('recognised as duplicate', () => pm.expect(result.duplicates).to.eql(1));",
+                  "pm.test('nothing stored twice', () => pm.expect(result.stored).to.eql(0));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reject an empty batch (VALIDATION_ERROR)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation { ingestFeedback(tenantId: \\\"{{tenantId}}\\\", records: []) { stored } }\"}"
+            },
+            "description": "The message validates in its constructor, before any handler runs. A schema extension types that failure so it arrives as a coded domain error rather than an anonymous 500."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('typed as a domain error', () => {",
+                  "  pm.expect(body.errors[0].extensions.code).to.eql('VALIDATION_ERROR');",
+                  "});",
+                  "pm.test('declared non-retryable', () => {",
+                  "  pm.expect(body.errors[0].extensions.retryable).to.eql(false);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Induce",
+      "item": [
+        {
+          "name": "Induce a candidate taxonomy",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Induce($tenantId: String!) { induceTaxonomy(tenantId: $tenantId, kMin: 2, kMax: 6) { versionId status nodes depth k silhouette coverage abstainRate macroF1 gateOutcome stability { idRetention labelChurn adjustedRandIndex retained new deprecated } } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\"}}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "description": "Runs the ten-step induction saga: mine reasons, embed, select k, cluster, label, verify, build the hierarchy, diff against the promoted version, classify, gate. Any step that fails compensates the ones before it, so a partial taxonomy is never persisted."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('no graphql errors', () => pm.expect(body.errors).to.be.undefined);",
+                  "const result = body.data.induceTaxonomy;",
+                  "pm.test('produced a candidate', () => pm.expect(result.status).to.eql('candidate'));",
+                  "pm.test('taxonomy is not degenerate', () => pm.expect(result.nodes).to.be.above(1));",
+                  "pm.test('k respected the requested range', () => {",
+                  "  pm.expect(result.k).to.be.at.least(2); pm.expect(result.k).to.be.at.most(6);",
+                  "});",
+                  "pm.collectionVariables.set('versionId', result.versionId);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Fetch the candidate version",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Version($tenantId: String!, $versionId: String) { version(tenantId: $tenantId, versionId: $versionId) { id status size depth createdAt parentVersionId nodes { id label description parentId level size origin } } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            },
+            "description": "Omit versionId to get the promoted taxonomy instead."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const version = pm.response.json().data.version;",
+                  "pm.test('nodes returned', () => pm.expect(version.nodes.length).to.be.above(0));",
+                  "pm.test('every node records its origin', () => {",
+                  "  version.nodes.forEach(n => pm.expect(n.origin).to.be.a('string').and.not.empty);",
+                  "});",
+                  "pm.collectionVariables.set('nodeId', version.nodes[0].id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List versions",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query { versions(tenantId: \\\"{{tenantId}}\\\", limit: 10) { id status nodes depth createdAt parentVersionId } }\"}"
+            }
+          }
+        },
+        {
+          "name": "Inspect one node and its children",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Node($tenantId: String!, $nodeId: String!, $versionId: String) { node(tenantId: $tenantId, nodeId: $nodeId, versionId: $versionId) { node { id label level size } children { id label size } } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"nodeId\":\"{{nodeId}}\",\"versionId\":\"{{versionId}}\"}}"
+            }
+          }
+        },
+        {
+          "name": "Unknown node (NODE_NOT_FOUND -> 404 mapping)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query { node(tenantId: \\\"{{tenantId}}\\\", nodeId: \\\"does-not-exist\\\") { node { id } } }\"}"
+            },
+            "description": "Every domain error carries a stable machine-readable `code` and a `retryable` flag; the HTTP layer maps the same code to a status for non-GraphQL clients."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = pm.response.json().errors[0];",
+                  "pm.test('coded not-found', () => pm.expect(err.extensions.code).to.include('NOT_FOUND'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Analytics",
+      "item": [
+        {
+          "name": "Top themes",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query { topThemes(tenantId: \\\"{{tenantId}}\\\", limit: 5) { nodeId label count } }\"}"
+            },
+            "description": "Reads the projection built when a version was promoted, not the raw feedback: the query side never re-clusters."
+          }
+        },
+        {
+          "name": "Theme trend",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Trend($tenantId: String!, $nodeId: String!) { themeTrend(tenantId: $tenantId, nodeId: $nodeId, buckets: 12) { bucket count } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"nodeId\":\"{{nodeId}}\"}}"
+            }
+          }
+        },
+        {
+          "name": "Assignments for one record",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Assignments($tenantId: String!, $recordId: String!) { recordAssignments(tenantId: $tenantId, recordId: $recordId) { recordId nodeId rawScore confidence abstained } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"recordId\":\"{{recordId}}\"}}"
+            }
+          }
+        },
+        {
+          "name": "Classify ad-hoc texts",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Classify($tenantId: String!, $texts: [String!]!) { classifyBatch(tenantId: $tenantId, texts: $texts) { versionId abstainRate decisions { recordId nodeId confidence margin abstained candidates { nodeId label score } } } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"texts\":[\"The export keeps failing on large reports.\",\"Quantum entanglement of sourdough starters.\"]}}"
+            },
+            "description": "Nothing is stored. The second text is deliberately off-topic: a healthy classifier abstains on it rather than forcing it into the nearest theme."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const result = pm.response.json().data.classifyBatch;",
+                  "pm.test('one decision per text', () => pm.expect(result.decisions.length).to.eql(2));",
+                  "pm.test('candidates are ranked best first', () => {",
+                  "  result.decisions.forEach(d => {",
+                  "    for (let i = 1; i < d.candidates.length; i++) {",
+                  "      pm.expect(d.candidates[i - 1].score).to.be.at.least(d.candidates[i].score);",
+                  "    }",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. Evolve",
+      "item": [
+        {
+          "name": "Ingest a new wave of feedback",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Ingest($tenantId: String!, $records: [FeedbackRecordInput!]!) { ingestFeedback(tenantId: $tenantId, records: $records) { stored duplicates } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"records\":[{\"externalId\":\"pm-7\",\"text\":\"Search returns no results whenever I use a filter, the ranking is wrong.\",\"source\":\"support_ticket\"},{\"externalId\":\"pm-8\",\"text\":\"The search box is unusable because every query is slow and mis-ranked.\",\"source\":\"support_ticket\"},{\"externalId\":\"pm-9\",\"text\":\"Filters in search never work and I cannot finish my report.\",\"source\":\"nps_comment\"}]}}"
+            },
+            "description": "A brand new theme arrives. The next induction must add a node for it without renumbering the themes that were already there."
+          }
+        },
+        {
+          "name": "Re-induce and prove ids survived",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Induce($tenantId: String!) { induceTaxonomy(tenantId: $tenantId, kMin: 2, kMax: 8) { versionId status nodes stability { idRetention labelChurn adjustedRandIndex meanCentroidDrift retained renamed new deprecated } } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\"}}"
+            },
+            "description": "The whole point of the service in one response: the stability block reports how many node ids were carried over, renamed, minted or deprecated."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const result = pm.response.json().data.induceTaxonomy;",
+                  "pm.test('id retention is a ratio', () => {",
+                  "  pm.expect(result.stability.idRetention).to.be.at.least(0);",
+                  "  pm.expect(result.stability.idRetention).to.be.at.most(1);",
+                  "});",
+                  "pm.test('ARI is in range', () => {",
+                  "  pm.expect(result.stability.adjustedRandIndex).to.be.at.least(-1);",
+                  "  pm.expect(result.stability.adjustedRandIndex).to.be.at.most(1);",
+                  "});",
+                  "pm.collectionVariables.set('versionId', result.versionId);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Evolution report",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Evolution($tenantId: String!, $versionId: String) { evolutionReport(tenantId: $tenantId, versionId: $versionId) { versionId payload } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            },
+            "description": "The per-node proposal list: match, rename, split, merge, new, deprecate. Reports are polymorphic, so the body travels as JSON."
+          }
+        },
+        {
+          "name": "Stability report",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Stability($tenantId: String!, $versionId: String) { stabilityReport(tenantId: $tenantId, versionId: $versionId) { idRetention labelChurn adjustedRandIndex meanCentroidDrift retained renamed new deprecated } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Govern",
+      "item": [
+        {
+          "name": "Pin an analyst label",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Pin($tenantId: String!, $nodeIds: [String!]) { applyOverride(tenantId: $tenantId, kind: \\\"pin_label\\\", nodeIds: $nodeIds, label: \\\"CSV Export Failures\\\", author: \\\"postman\\\", note: \\\"Agreed wording with the support team\\\") { overrideId kind applied } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"nodeIds\":[\"{{nodeId}}\"]}}"
+            },
+            "description": "Overrides are an append-only log, not an edit. They are replayed on every future induction, so an analyst's decision survives retrains it was never told about."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const result = pm.response.json().data.applyOverride;",
+                  "pm.test('override applied', () => pm.expect(result.applied).to.be.above(0));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List overrides",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query { overrides(tenantId: \\\"{{tenantId}}\\\") { id kind author createdAt nodeIds recordId label note } }\"}"
+            },
+            "description": "Oldest first: replay order is part of the semantics, so the API never returns them in an arbitrary order."
+          }
+        },
+        {
+          "name": "Reject an unknown override kind",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation { applyOverride(tenantId: \\\"{{tenantId}}\\\", kind: \\\"delete_everything\\\") { overrideId } }\"}"
+            },
+            "description": "The override kind is a closed enum in the domain even though it crosses the wire as a string."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = pm.response.json().errors[0];",
+                  "pm.test('validation error', () => pm.expect(err.extensions.code).to.eql('VALIDATION_ERROR'));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "6. Gate and promote",
+      "item": [
+        {
+          "name": "Register golden labels",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Golden($tenantId: String!, $labels: [GoldenLabelInput!]!) { registerGoldenLabels(tenantId: $tenantId, labels: $labels) { tenantId registered } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"labels\":[{\"recordId\":\"pm-1\",\"nodeId\":\"{{nodeId}}\"},{\"recordId\":\"pm-2\",\"nodeId\":\"{{nodeId}}\"}]}}"
+            },
+            "description": "Without a golden set the gate can only check behavioural signals (coverage, abstention, stability); with one it can check macro and micro F1 too."
+          }
+        },
+        {
+          "name": "Evaluate quality on demand",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Evaluate($tenantId: String!, $versionId: String) { evaluateQuality(tenantId: $tenantId, versionId: $versionId) { versionId payload } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            }
+          }
+        },
+        {
+          "name": "Quality report",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"query Quality($tenantId: String!, $versionId: String) { qualityReport(tenantId: $tenantId, versionId: $versionId) { versionId payload } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            }
+          }
+        },
+        {
+          "name": "Promote the candidate",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Promote($tenantId: String!, $versionId: String!) { promoteVersion(tenantId: $tenantId, versionId: $versionId) { tenantId versionId status } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            },
+            "description": "Promotion supersedes the previous live version, re-projects every assignment and invalidates the read cache. Use `force: true` to promote a version the gate parked."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "if (body.errors) {",
+                  "  pm.test('blocked by the quality gate, which is a valid outcome', () => {",
+                  "    pm.expect(body.errors[0].extensions.code).to.eql('QUALITY_GATE_FAILED');",
+                  "  });",
+                  "} else {",
+                  "  pm.test('now promoted', () => pm.expect(body.data.promoteVersion.status).to.eql('promoted'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Promote an already-promoted version (INVALID_TRANSITION)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Promote($tenantId: String!, $versionId: String!) { promoteVersion(tenantId: $tenantId, versionId: $versionId) { status } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            },
+            "description": "The version lifecycle is a state machine, not a status column: PROMOTED has no edge back to PROMOTED."
+          }
+        },
+        {
+          "name": "Reject a version",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"mutation Reject($tenantId: String!, $versionId: String!) { rejectVersion(tenantId: $tenantId, versionId: $versionId, reason: \\\"superseded by a manual review\\\") { versionId status } }\",\"variables\":{\"tenantId\":\"{{tenantId}}\",\"versionId\":\"{{versionId}}\"}}"
+            },
+            "description": "Rejecting a candidate leaves the promoted taxonomy completely untouched - the read path never observes a half-applied change."
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Introspection",
+      "item": [
+        {
+          "name": "Health through the graph",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"{ health { status service environment } }\"}"
+            }
+          }
+        },
+        {
+          "name": "Schema introspection",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Correlation-ID", "value": "{{correlationId}}" }
+            ],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\"query\":\"{ __schema { queryType { fields { name description } } mutationType { fields { name description } } } }\"}"
+            },
+            "description": "Every field carries a description, so the schema is the API documentation."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const schema = pm.response.json().data.__schema;",
+                  "pm.test('queries are documented', () => {",
+                  "  schema.queryType.fields.forEach(f => pm.expect(f.description, f.name).to.be.a('string').and.not.empty);",
+                  "});",
+                  "pm.test('mutations are documented', () => {",
+                  "  schema.mutationType.fields.forEach(f => pm.expect(f.description, f.name).to.be.a('string').and.not.empty);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

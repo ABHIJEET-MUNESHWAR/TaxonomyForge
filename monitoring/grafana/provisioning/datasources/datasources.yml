@@ -1,0 +1,21 @@
+apiVersion: 1
+
+# Prometheus is the only datasource: every panel in the shipped dashboards reads
+# from it. Jaeger is added as a second datasource so the trace ids in the JSON
+# logs can be pasted straight into Grafana Explore.
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST
+
+  - name: Jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false

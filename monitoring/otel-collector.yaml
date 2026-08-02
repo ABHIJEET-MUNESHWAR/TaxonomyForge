@@ -1,0 +1,112 @@
+# OpenTelemetry Collector configuration for TaxonomyForge.
+#
+# The service exports OTLP spans to this collector (TF_OTLP_ENDPOINT). The
+# collector does three things:
+#   1. forwards traces to Jaeger for human inspection,
+#   2. derives RED metrics from spans (spanmetrics) and exposes them to
+#      Prometheus on :8889, so trace-derived and app-emitted rates can be
+#      cross-checked against each other,
+#   3. enforces memory limits so a trace burst can never OOM the node.
+#
+# Tail sampling keeps 100% of errors and slow spans and 10% of the rest: the
+# interesting traces are always kept, the boring ones are paid for once.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Must be first in every pipeline: it refuses data before the heap is at risk.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 20
+
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+  resource:
+    attributes:
+      - key: service.namespace
+        value: taxonomyforge
+        action: upsert
+      - key: deployment.environment
+        from_attribute: env
+        action: insert
+
+  tail_sampling:
+    decision_wait: 30s
+    num_traces: 50000
+    expected_new_traces_per_sec: 200
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      # An induction legitimately takes seconds, so a plain latency policy would
+      # keep every one of them. 15s is well past a healthy retrain and catches
+      # only the pathological ones.
+      - name: keep-slow
+        type: latency
+        latency:
+          threshold_ms: 15000
+      # Every induction saga is kept regardless of latency: it is the run that
+      # decides whether ids stay stable, and there are few enough of them that
+      # sampling one away is a real loss.
+      - name: keep-inductions
+        type: string_attribute
+        string_attribute:
+          key: operation
+          values: ["induce_taxonomy", "promote_version"]
+      - name: baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+connectors:
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, 30s]
+    dimensions:
+      - name: operation
+      - name: tenant
+    metrics_flush_interval: 15s
+
+exporters:
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: taxonomyforge_traces
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  debug:
+    verbosity: basic
+
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: basic
+      address: 0.0.0.0:8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, tail_sampling, batch]
+      exporters: [otlp/jaeger, spanmetrics]
+    metrics/spanmetrics:
+      receivers: [spanmetrics]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]

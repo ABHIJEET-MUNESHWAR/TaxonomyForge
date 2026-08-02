@@ -1,0 +1,327 @@
+name: CI
+
+# Gates, in the order a change breaks them:
+#   lint      -> style/import hygiene, seconds
+#   test      -> the suite on three interpreters, with a coverage floor
+#   benchmark -> the complexity claims in the README still hold
+#   security  -> dependency CVEs and obvious code smells
+#   docker    -> the image builds AND the container actually answers
+#   configs   -> alert rules, dashboards and the Postman collection parse
+#
+# Nothing here is allowed to be advisory: every job that can fail, fails the
+# build. `continue-on-error` appears exactly zero times.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: Lint & format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # Pinned on purpose: ruff 0.16 turned the `I` (isort) rules on by default
+      # and an unpinned install would have broken every existing branch.
+      - name: Install ruff
+        run: python -m pip install ruff==0.16.0
+
+      - name: ruff check
+        run: ruff check --output-format=github .
+
+      - name: ruff format --check
+        run: ruff format --check .
+
+  test:
+    name: Tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      # The optional extras are installed so the adapter tests exercise the real
+      # client code paths (asyncpg/aiokafka/redis/httpx imports) rather than
+      # only the in-memory fallbacks.
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,postgres,kafka,redis,llm]"
+
+      - name: Run the suite with coverage
+        run: |
+          python -m pytest -q \
+            --cov=taxonomyforge \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-fail-under=85
+
+      - name: Upload coverage XML
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          retention-days: 7
+
+  benchmark:
+    name: Complexity gate
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: python -m pip install -e "."
+
+      # `--check` fits a log-log line through the measured times at four corpus
+      # sizes and fails if any kernel's empirical exponent exceeds its documented
+      # limit. It gates asymptotics, not wall-clock, so a noisy shared runner
+      # cannot produce a false failure.
+      - name: Assert documented complexity still holds
+        run: python -m benchmarks.bench_taxonomy --check --repeats 3
+
+      - name: Publish benchmark JSON
+        run: python -m benchmarks.bench_taxonomy --json --repeats 3 > benchmarks.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks
+          path: benchmarks.json
+          retention-days: 14
+
+  security:
+    name: Dependency & code audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install tools
+        run: python -m pip install pip-audit==2.7.3 bandit==1.7.9
+
+      - name: Audit declared dependencies for known CVEs
+        run: pip-audit --strict --progress-spinner off .
+
+      # The scan is scoped to the package rather than the repo so B101 (assert)
+      # in tests is not reported; the package itself must be assert-free on
+      # runtime paths anyway.
+      - name: Static security scan
+        run: bandit -r taxonomyforge -ll
+
+  docker:
+    name: Image build & live smoke test
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          tags: taxonomyforge/api:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          push: false
+          load: true
+          tags: taxonomyforge/worker:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Building is not proof of anything. Boot the image with the demo tenant
+      # and drive a real GraphQL query through it.
+      - name: Boot the container
+        run: |
+          docker run -d --name tf-ci \
+            -e TF_BOOTSTRAP_DEMO=true \
+            -e TF_LOG_JSON=true \
+            -p 8000:8000 \
+            taxonomyforge/api:ci
+
+      - name: Wait for the HEALTHCHECK to go healthy
+        run: |
+          for i in $(seq 1 60); do
+            state=$(docker inspect -f '{{.State.Health.Status}}' tf-ci)
+            echo "attempt $i: $state"
+            [ "$state" = "healthy" ] && exit 0
+            [ "$state" = "unhealthy" ] && break
+            sleep 2
+          done
+          docker logs tf-ci
+          exit 1
+
+      - name: Smoke test the GraphQL surface
+        run: |
+          set -euo pipefail
+
+          # The demo tenant is seeded and induced at boot, so a promoted
+          # taxonomy with real themes must already be queryable.
+          body=$(curl -fsS -X POST http://127.0.0.1:8000/graphql \
+            -H 'content-type: application/json' \
+            -H 'x-correlation-id: ci-smoke-1' \
+            -d '{"query":"{ topThemes(tenantId: \"demo\", limit: 3) { nodeId label count } health { status service } }"}')
+          echo "$body"
+          SMOKE_BODY="$body" python -c 'import json,os; d=json.loads(os.environ["SMOKE_BODY"]); assert "errors" not in d, d; assert d["data"]["health"]["service"] == "taxonomyforge", d; assert len(d["data"]["topThemes"]) > 0, d; print("graphql smoke ok")'
+
+          # Ids must survive a retrain. Induce a second version over the same
+          # corpus and assert the stability block reports carried-over ids.
+          eve=$(curl -fsS -X POST http://127.0.0.1:8000/graphql \
+            -H 'content-type: application/json' \
+            -d '{"query":"mutation { induceTaxonomy(tenantId: \"demo\", kMin: 2, kMax: 6) { versionId nodes stability { idRetention retained } } }"}')
+          echo "$eve"
+          EVO_BODY="$eve" python -c 'import json,os; d=json.loads(os.environ["EVO_BODY"]); assert "errors" not in d, d; s=d["data"]["induceTaxonomy"]["stability"]; assert s["retained"] > 0, d; assert s["idRetention"] > 0.0, d; print("stability smoke ok")'
+
+          # Metrics must be Prometheus text with our namespace in it.
+          curl -fsS http://127.0.0.1:8000/metrics | grep -q '^tf_requests_total'
+          echo 'metrics smoke ok'
+
+          # An empty batch must be a typed VALIDATION_ERROR, not an anonymous
+          # 500. The message validates in its constructor, before the handler
+          # runs, so this is a regression guard for a real defect.
+          err=$(curl -fsS -X POST http://127.0.0.1:8000/graphql \
+            -H 'content-type: application/json' \
+            -d '{"query":"mutation { ingestFeedback(tenantId: \"demo\", records: []) { stored } }"}')
+          echo "$err" | grep -q 'VALIDATION_ERROR'
+          echo 'error-mapping smoke ok'
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs tf-ci
+
+      - name: Tear down
+        if: always()
+        run: docker rm -f tf-ci || true
+
+  configs:
+    name: Validate ops artefacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # promtool parses AND type-checks every PromQL expression in alerts.yml,
+      # so a typo in a metric name fails here instead of at 3am.
+      - name: Install promtool & amtool
+        run: |
+          curl -fsSL -o prom.tar.gz https://github.com/prometheus/prometheus/releases/download/v2.53.0/prometheus-2.53.0.linux-amd64.tar.gz
+          tar -xzf prom.tar.gz
+          sudo install prometheus-2.53.0.linux-amd64/promtool /usr/local/bin/promtool
+          curl -fsSL -o am.tar.gz https://github.com/prometheus/alertmanager/releases/download/v0.27.0/alertmanager-0.27.0.linux-amd64.tar.gz
+          tar -xzf am.tar.gz
+          sudo install alertmanager-0.27.0.linux-amd64/amtool /usr/local/bin/amtool
+
+      - name: Check alert rules
+        run: promtool check rules monitoring/alerts.yml
+
+      - name: Check the Prometheus config
+        run: promtool check config monitoring/prometheus.yml
+
+      - name: Check Alertmanager config
+        # The receiver URLs are environment placeholders; expand them to a valid
+        # dummy so amtool validates structure rather than secrets.
+        run: |
+          sed -e 's#\${GRAFANA_ONCALL_WEBHOOK_URL}#http://oncall.invalid/hook#' \
+              -e 's#\${SLACK_WEBHOOK_URL}#http://slack.invalid/hook#' \
+              monitoring/alertmanager.yml > /tmp/alertmanager.yml
+          amtool check-config /tmp/alertmanager.yml
+
+      - name: Validate Grafana dashboards & Postman collection
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+
+          failures = []
+
+          for path in sorted(pathlib.Path("monitoring/grafana/dashboards").glob("*.json")):
+              board = json.loads(path.read_text())
+              if not board.get("uid") or not board.get("title"):
+                  failures.append(f"{path}: missing uid/title")
+              if not board.get("panels"):
+                  failures.append(f"{path}: no panels")
+              for panel in board.get("panels", []):
+                  if panel.get("type") != "row" and not panel.get("targets"):
+                      failures.append(f"{path}: panel {panel.get('id')} has no targets")
+              print(f"ok {path} ({len(board.get('panels', []))} panels)")
+
+          collection = json.loads(pathlib.Path("postman/TaxonomyForge.postman_collection.json").read_text())
+          if "info" not in collection or "item" not in collection:
+              failures.append("postman: not a v2.1 collection")
+          count = 0
+          def walk(items):
+              global count
+              for item in items:
+                  if "item" in item:
+                      walk(item["item"])
+                  else:
+                      count += 1
+                      if "request" not in item:
+                          failures.append(f"postman: {item.get('name')} has no request")
+          walk(collection["item"])
+          print(f"ok postman collection ({count} requests)")
+
+          if failures:
+              print("\n".join(failures))
+              sys.exit(1)
+          PY
+
+      - name: Validate compose file
+        run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Validate the SQL migration parses
+        run: |
+          docker run --rm -d --name tf-pg -e POSTGRES_PASSWORD=x -e POSTGRES_DB=taxonomyforge postgres:16-alpine
+          for i in $(seq 1 30); do docker exec tf-pg pg_isready -U postgres && break; sleep 2; done
+          docker cp db/migrations/0001_init.sql tf-pg:/tmp/0001_init.sql
+          docker exec tf-pg psql -v ON_ERROR_STOP=1 -U postgres -d taxonomyforge -f /tmp/0001_init.sql
+          docker rm -f tf-pg

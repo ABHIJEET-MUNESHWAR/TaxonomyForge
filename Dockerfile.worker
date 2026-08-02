@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1.7
+#
+# TaxonomyForge worker image.
+#
+# Separate from the API on purpose: an induction is a multi-second numpy burn
+# that would otherwise compete with the request path for the same GIL. This
+# image adds the Kafka client and drops the HTTP healthcheck, because the worker
+# binds no port - liveness is proven by consuming and by retraining.
+
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+RUN python -m pip install --no-cache-dir build==1.2.1
+COPY pyproject.toml README.md LICENSE ./
+COPY taxonomyforge ./taxonomyforge
+RUN python -m build --wheel --outdir /wheels
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN groupadd --gid 10001 taxonomyforge \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin taxonomyforge
+
+WORKDIR /app
+
+COPY --from=builder /wheels /wheels
+RUN python -m pip install --no-cache-dir "$(ls /wheels/*.whl)[postgres,redis,kafka,llm]" \
+    && rm -rf /wheels
+
+USER 10001:10001
+
+# No HEALTHCHECK: there is nothing to curl. The worker's health is observable
+# through tf_versions_total{status="candidate"} and the consumer lag.
+CMD ["python", "-m", "taxonomyforge.worker"]

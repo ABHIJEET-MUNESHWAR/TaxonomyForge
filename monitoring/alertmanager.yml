@@ -1,0 +1,100 @@
+# Alertmanager routing for TaxonomyForge.
+#
+# Routing policy in one sentence: critical pages Grafana OnCall, warning goes to
+# Slack, info is collected but never paged, and everything is grouped by
+# (alertname, component) so one bad retrain produces one notification instead of
+# nine.
+#
+# The webhook URLs come from the environment so no secret is committed. With the
+# variables unset, compose substitutes a harmless localhost default and
+# Alertmanager still starts - a misconfigured receiver must never stop alerts
+# from being evaluated.
+
+global:
+  resolve_timeout: 5m
+
+templates: []
+
+route:
+  receiver: oncall-warning
+  # Group by the alert and the subsystem, not the instance: two API replicas
+  # failing the same way is one incident.
+  group_by: ["alertname", "component"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity = "critical"
+      receiver: oncall-critical
+      # Pages go out fast and repeat aggressively until someone acknowledges.
+      group_wait: 10s
+      group_interval: 2m
+      repeat_interval: 30m
+      continue: false
+
+    - matchers:
+        - severity = "warning"
+      receiver: oncall-warning
+
+    - matchers:
+        - severity = "info"
+      receiver: firehose
+      repeat_interval: 24h
+
+inhibit_rules:
+  # If the API is down, every downstream symptom (latency, stalled ingestion,
+  # no promotions) is a consequence. Suppress them so the page says one thing.
+  - source_matchers:
+      - alertname = "TaxonomyForgeAPIDown"
+    target_matchers:
+      - severity =~ "warning|critical"
+    equal: ["service"]
+
+  # A critical of a given alertname always suppresses its warning twin.
+  - source_matchers:
+      - severity = "critical"
+    target_matchers:
+      - severity = "warning"
+    equal: ["alertname", "component"]
+
+  # An open breaker explains the retry storm that preceded it.
+  - source_matchers:
+      - alertname = "TaxonomyForgeCircuitBreakerOpen"
+    target_matchers:
+      - alertname = "TaxonomyForgeRetryStorm"
+    equal: ["dependency"]
+
+  # Broken id retention is the root cause; the label churn and ARI alerts that
+  # fire alongside it are the same bad retrain seen from two other angles.
+  - source_matchers:
+      - alertname = "TaxonomyForgeIdRetentionLow"
+    target_matchers:
+      - alertname =~ "TaxonomyForgeLabelChurnHigh|TaxonomyForgePartitionUnstable"
+    equal: ["tenant"]
+
+  # An open LLM breaker fully explains labels coming from the fallback path.
+  - source_matchers:
+      - alertname = "TaxonomyForgeCircuitBreakerOpen"
+    target_matchers:
+      - alertname = "TaxonomyForgeLabelFallbackHigh"
+    equal: ["service"]
+
+receivers:
+  - name: oncall-critical
+    webhook_configs:
+      # Grafana OnCall's Alertmanager integration URL. send_resolved lets OnCall
+      # auto-close the incident when the rule stops firing.
+      - url: "${GRAFANA_ONCALL_WEBHOOK_URL}"
+        send_resolved: true
+        max_alerts: 0
+
+  - name: oncall-warning
+    webhook_configs:
+      - url: "${SLACK_WEBHOOK_URL}"
+        send_resolved: true
+
+  - name: firehose
+    webhook_configs:
+      - url: "${SLACK_WEBHOOK_URL}"
+        send_resolved: false

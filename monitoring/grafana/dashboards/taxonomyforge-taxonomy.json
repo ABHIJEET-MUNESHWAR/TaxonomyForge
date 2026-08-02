@@ -1,0 +1,257 @@
+{
+  "uid": "taxonomyforge-taxonomy",
+  "title": "TaxonomyForge / Taxonomy health",
+  "tags": ["taxonomyforge", "induction", "stability", "agent"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "editable": false,
+  "time": { "from": "now-7d", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "tenant",
+        "label": "Tenant",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(tf_taxonomy_nodes, tenant)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Id retention",
+      "description": "The headline promise: the share of previous node ids carried into the newest version. Below 0.70 every downstream saved view breaks.",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.7 },
+              { "color": "green", "value": 0.9 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        { "refId": "A", "expr": "min by (tenant) (tf_id_retention_ratio{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Label churn",
+      "description": "Share of retained ids whose label text changed. Stable ids with rewritten labels still confuse a human reader.",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.3 },
+              { "color": "red", "value": 0.5 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        { "refId": "A", "expr": "max by (tenant) (tf_label_churn_ratio{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Adjusted Rand index",
+      "description": "Agreement between the old and new record partitions. Low ARI with high id retention is the dangerous case: familiar labels, different records.",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": -1, "max": 1, "decimals": 3 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "min by (tenant) (tf_adjusted_rand_index{tenant=~\"$tenant\"})", "legendFormat": "{{tenant}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Abstain ratio",
+      "description": "Share of the last classified batch that fell below the confidence and margin thresholds. Rising abstention is the signal to retrain.",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.25 },
+              { "color": "red", "value": 0.4 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [{ "refId": "A", "expr": "tf_abstain_ratio", "legendFormat": "abstained" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Stability over time",
+      "description": "Retention, churn and ARI on one axis, because they are only interpretable together.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1, "custom": { "fillOpacity": 5 } }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "tf_id_retention_ratio{tenant=~\"$tenant\"}", "legendFormat": "retention {{tenant}}" },
+        { "refId": "B", "expr": "tf_label_churn_ratio{tenant=~\"$tenant\"}", "legendFormat": "churn {{tenant}}" },
+        { "refId": "C", "expr": "tf_adjusted_rand_index{tenant=~\"$tenant\"}", "legendFormat": "ARI {{tenant}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Evolution proposals by kind",
+      "description": "match / rename / split / merge / new / deprecate. A healthy retrain is mostly matches; a wall of NEW means the matcher failed and ids were regenerated.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (kind) (increase(tf_evolution_proposals_total[1h]))", "legendFormat": "{{kind}}" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Taxonomy shape",
+      "description": "Node count and depth per tenant. A sudden collapse to one node is a degenerate clustering, not a simplification.",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 13 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "tf_taxonomy_nodes{tenant=~\"$tenant\"}", "legendFormat": "nodes {{tenant}}" },
+        { "refId": "B", "expr": "tf_taxonomy_depth{tenant=~\"$tenant\"}", "legendFormat": "depth {{tenant}}" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Clustering quality",
+      "description": "Selected k, Lloyd iterations and the silhouette that justified the k. Iterations pinned at the cap means the run did not converge.",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 13 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "tf_cluster_silhouette", "legendFormat": "silhouette" },
+        { "refId": "B", "expr": "histogram_quantile(0.50, sum by (le) (rate(tf_cluster_k_bucket[6h])))", "legendFormat": "median k" },
+        { "refId": "C", "expr": "histogram_quantile(0.95, sum by (le) (rate(tf_cluster_iterations_bucket[6h])))", "legendFormat": "p95 iterations" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Centroid drift of retained nodes",
+      "description": "How far an id's meaning moved between versions. Keeping an id on a node that drifted past 0.4 is worse than minting a new one.",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 13 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(tf_centroid_drift_bucket[6h])))", "legendFormat": "p50" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(tf_centroid_drift_bucket[6h])))", "legendFormat": "p95" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Promotion funnel",
+      "description": "Version transitions and gate verdicts. Candidates rising while promotions stay flat means the gate is doing its job - or is too strict.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (status) (increase(tf_versions_total[6h]))", "legendFormat": "versions {{status}}" },
+        { "refId": "B", "expr": "sum by (outcome) (increase(tf_quality_gate_total[6h]))", "legendFormat": "gate {{outcome}}" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Quality: macro F1 and calibration error",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "tf_quality_macro_f1{tenant=~\"$tenant\"}", "legendFormat": "macro F1 {{tenant}}" },
+        { "refId": "B", "expr": "tf_calibration_ece", "legendFormat": "ECE {{method}}" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Induction saga steps",
+      "description": "Per step, by outcome. The first step to show `error` is the one to read the logs for; `compensated` counts rollbacks.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (step, outcome) (increase(tf_saga_steps_total[6h]))", "legendFormat": "{{step}} {{outcome}}" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Label provenance and grounding",
+      "description": "Where labels came from (llm / repaired / fallback) and how many the grounding verifier rejected. A rising fallback share is silent LLM degradation.",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (source) (increase(tf_label_source_total[6h]))", "legendFormat": "source {{source}}" },
+        { "refId": "B", "expr": "sum by (result) (increase(tf_label_verification_total[6h]))", "legendFormat": "verify {{result}}" }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Judge scores and token spend",
+      "description": "LLM-as-judge coherence against the token budget that bought it.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 34 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(tf_judge_score_bucket[6h])))", "legendFormat": "median judge score" },
+        { "refId": "B", "expr": "sum by (direction) (rate(tf_llm_tokens_total[1h]))", "legendFormat": "tokens/s {{direction}}" }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Analyst overrides",
+      "description": "Applied against conflicting, by kind. Conflicts mean two analysts disagreed and replay skipped the later instruction.",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 34 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (kind, outcome) (increase(tf_overrides_total[24h]))", "legendFormat": "{{kind}} {{outcome}}" }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Reason mining yield",
+      "description": "Spans mined per record. A collapse here starves the labeller of evidence and pushes it onto the fallback path.",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 41 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(tf_reasons_mined_total[15m]))", "legendFormat": "spans/s" },
+        { "refId": "B", "expr": "histogram_quantile(0.50, sum by (le) (rate(tf_reason_spans_per_record_bucket[1h])))", "legendFormat": "median spans/record" },
+        { "refId": "C", "expr": "sum by (embedder) (rate(tf_embeddings_total[15m]))", "legendFormat": "vectors/s {{embedder}}" }
+      ]
+    }
+  ]
+}

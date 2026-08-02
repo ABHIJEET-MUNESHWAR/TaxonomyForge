@@ -1,0 +1,338 @@
+# TaxonomyForge alert rules.
+#
+# The rules are grouped by what they protect, and every one of them names a
+# metric that the service actually writes - `promtool check rules` in CI parses
+# each expression, so a renamed collector fails the build instead of silently
+# producing an alert that can never fire.
+#
+# The unusual ones are the stability rules. Most services alert on latency and
+# errors; here the thing most likely to hurt a customer is a retrain that
+# quietly renumbers every theme, so id retention, label churn and ARI are
+# first-class paging signals.
+
+groups:
+  # ------------------------------------------------------------ availability --
+  - name: taxonomyforge-availability
+    rules:
+      - alert: TaxonomyForgeAPIDown
+        expr: up{job="taxonomyforge-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "TaxonomyForge API is not being scraped"
+          description: "Prometheus has failed to scrape {{ $labels.instance }} for 2 minutes."
+          runbook: "Check `docker compose logs api`; the HEALTHCHECK restarts a wedged process automatically."
+
+      - alert: TaxonomyForgeHighErrorRate
+        # RED: the E. 5% of operations failing is well above the noise floor of
+        # a service whose validation errors are typed and counted separately.
+        expr: |
+          sum(rate(tf_requests_total{outcome="error"}[5m]))
+            / clamp_min(sum(rate(tf_requests_total[5m])), 0.001) > 0.05
+        for: 10m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "Over 5% of operations are failing"
+          description: "Error ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: TaxonomyForgeLatencyP95High
+        # RED: the D. 1.5s at p95 is generous for a read; an induction runs on
+        # the worker and is measured by the saga rules below, not here.
+        expr: |
+          histogram_quantile(
+            0.95, sum by (le, operation) (rate(tf_request_duration_seconds_bucket[5m]))
+          ) > 1.5
+        for: 10m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "p95 latency above 1.5s for {{ $labels.operation }}"
+          description: "p95 is {{ $value | humanizeDuration }}."
+
+      - alert: TaxonomyForgeRateLimitingClients
+        expr: sum(rate(tf_rate_limited_total[5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "Clients are being rate limited"
+          description: "{{ $value | printf \"%.2f\" }} rejections/s. Either a client is misbehaving or TF_API_RATE_LIMIT_PER_SECOND is too low."
+
+  # ---------------------------------------------------------------- ingestion --
+  - name: taxonomyforge-ingestion
+    rules:
+      - alert: TaxonomyForgeIngestionStalled
+        # No new feedback for an hour on a service whose whole job is reacting
+        # to feedback means the upstream producer, not this service, is broken -
+        # but it is this service that will look stale.
+        expr: sum(rate(tf_records_ingested_total[30m])) == 0
+        for: 60m
+        labels:
+          severity: warning
+          component: ingest
+        annotations:
+          summary: "No feedback ingested for an hour"
+          description: "Check the Kafka ingest topic and the upstream connector."
+
+      - alert: TaxonomyForgeHighRejectionRate
+        expr: |
+          sum(rate(tf_records_rejected_total[15m]))
+            / clamp_min(sum(rate(tf_records_ingested_total[15m])) + sum(rate(tf_records_rejected_total[15m])), 0.001) > 0.25
+        for: 15m
+        labels:
+          severity: warning
+          component: ingest
+        annotations:
+          summary: "Over a quarter of incoming records are rejected"
+          description: "Rejection ratio {{ $value | humanizePercentage }}, dominant reason is in tf_records_rejected_total{reason}."
+
+  # ------------------------------------------------------------- ind/stability --
+  - name: taxonomyforge-stability
+    rules:
+      - alert: TaxonomyForgeIdRetentionLow
+        # The headline promise of this service: ids survive a retrain. Below
+        # 70% every downstream dashboard, saved filter and alert breaks at once.
+        expr: min by (tenant) (tf_id_retention_ratio) < 0.70
+        for: 15m
+        labels:
+          severity: critical
+          component: evolution
+        annotations:
+          summary: "Node id retention below 70% for tenant {{ $labels.tenant }}"
+          description: "Retention is {{ $value | humanizePercentage }}. Downstream saved views keyed on node ids will break; do not promote."
+          runbook: "Inspect stabilityReport(versionId:) and compare match_threshold against the drift histogram."
+
+      - alert: TaxonomyForgeLabelChurnHigh
+        # Ids can survive while every label is rewritten, which is just as
+        # confusing for a human reader - so churn is alerted separately.
+        expr: max by (tenant) (tf_label_churn_ratio) > 0.50
+        for: 15m
+        labels:
+          severity: warning
+          component: evolution
+        annotations:
+          summary: "Over half the retained nodes were relabelled for {{ $labels.tenant }}"
+          description: "Label churn is {{ $value | humanizePercentage }}."
+
+      - alert: TaxonomyForgePartitionUnstable
+        # ARI compares the old and new record-to-node partitions. A low value
+        # with high id retention is the worst combination: the labels look
+        # familiar but the records behind them moved.
+        expr: min by (tenant) (tf_adjusted_rand_index) < 0.40
+        for: 30m
+        labels:
+          severity: warning
+          component: evolution
+        annotations:
+          summary: "Assignment partition changed sharply for {{ $labels.tenant }}"
+          description: "ARI is {{ $value | printf \"%.2f\" }} - records moved between themes even where ids were kept."
+
+      - alert: TaxonomyForgeCentroidDriftHigh
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(tf_centroid_drift_bucket[1h]))) > 0.40
+        for: 30m
+        labels:
+          severity: warning
+          component: evolution
+        annotations:
+          summary: "Retained nodes are drifting fast"
+          description: "p95 centroid drift {{ $value | printf \"%.2f\" }} cosine. An id kept on a node that no longer means the same thing is worse than a new id."
+
+      - alert: TaxonomyForgeClusteringDegenerate
+        # A silhouette this low means the k-sweep found no real structure; the
+        # taxonomy it produces is arbitrary even though nothing errored.
+        expr: tf_cluster_silhouette < 0.05
+        for: 30m
+        labels:
+          severity: warning
+          component: induction
+        annotations:
+          summary: "Selected clustering has almost no separation"
+          description: "Silhouette {{ $value | printf \"%.3f\" }}. Check corpus size and TF_K_MIN/TF_K_MAX."
+
+      - alert: TaxonomyForgeTaxonomyCollapsed
+        expr: min by (tenant) (tf_taxonomy_nodes) < 2
+        for: 30m
+        labels:
+          severity: warning
+          component: induction
+        annotations:
+          summary: "Taxonomy for {{ $labels.tenant }} collapsed to fewer than 2 nodes"
+          description: "A one-node taxonomy classifies everything the same way and is indistinguishable from no taxonomy."
+
+  # ---------------------------------------------------------------- promotion --
+  - name: taxonomyforge-quality
+    rules:
+      - alert: TaxonomyForgeQualityGateFailing
+        expr: |
+          sum(rate(tf_quality_gate_total{outcome="fail"}[6h]))
+            / clamp_min(sum(rate(tf_quality_gate_total[6h])), 0.001) > 0.5
+        for: 1h
+        labels:
+          severity: warning
+          component: quality
+        annotations:
+          summary: "Most candidates are failing the promotion gate"
+          description: "{{ $value | humanizePercentage }} of gate evaluations failed. The promoted taxonomy is going stale even though nothing is erroring."
+
+      - alert: TaxonomyForgeNoPromotions
+        # The gate can be passing while nothing is promoted, if the saga fails
+        # after the gate. This catches the whole pipeline going quiet.
+        expr: sum(increase(tf_versions_total{status="promoted"}[24h])) == 0
+        for: 2h
+        labels:
+          severity: warning
+          component: induction
+        annotations:
+          summary: "No taxonomy promoted in 24 hours"
+          description: "Check tf_saga_steps_total{outcome=\"error\"} for the step that is blocking."
+
+      - alert: TaxonomyForgeAbstainRateHigh
+        # High abstention means the taxonomy no longer covers what people are
+        # writing about - a classic signal that it is time to retrain.
+        expr: tf_abstain_ratio > 0.40
+        for: 30m
+        labels:
+          severity: warning
+          component: classify
+        annotations:
+          summary: "Over 40% of records abstained"
+          description: "Abstain ratio {{ $value | humanizePercentage }}. The live taxonomy is drifting out of coverage."
+
+      - alert: TaxonomyForgeCalibrationDegraded
+        expr: max by (method) (tf_calibration_ece) > 0.20
+        for: 1h
+        labels:
+          severity: warning
+          component: classify
+        annotations:
+          summary: "Confidence scores are poorly calibrated ({{ $labels.method }})"
+          description: "ECE {{ $value | printf \"%.3f\" }}. Downstream thresholds tuned on confidence are no longer meaningful."
+
+      - alert: TaxonomyForgeSagaCompensating
+        expr: sum(rate(tf_saga_steps_total{outcome="compensated"}[1h])) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: induction
+        annotations:
+          summary: "Induction saga is rolling back"
+          description: "{{ $labels.step }} is compensating. A failed induction is safe but produces no new taxonomy."
+
+      - alert: TaxonomyForgeOverrideConflicts
+        expr: sum(rate(tf_overrides_total{outcome="conflict"}[1h])) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: overrides
+        annotations:
+          summary: "Analyst overrides are conflicting"
+          description: "Two analysts have issued contradictory instructions; replay is skipping the later one."
+
+  # ------------------------------------------------------------------- agent --
+  - name: taxonomyforge-agent
+    rules:
+      - alert: TaxonomyForgeLabelFallbackHigh
+        # The single best indicator of silent LLM degradation: nothing errors,
+        # labels keep appearing, they are just no longer LLM-written.
+        expr: |
+          sum(rate(tf_label_source_total{source="fallback"}[30m]))
+            / clamp_min(sum(rate(tf_label_source_total[30m])), 0.001) > 0.30
+        for: 30m
+        labels:
+          severity: warning
+          component: agent
+        annotations:
+          summary: "Over 30% of labels came from the deterministic fallback"
+          description: "The LLM path is degrading silently. Check tf_circuit_breaker_state{dependency=\"llm\"}."
+
+      - alert: TaxonomyForgeGroundingRejectionsHigh
+        # The verifier rejecting most labels means the model is hallucinating
+        # vocabulary that is not in the evidence.
+        expr: |
+          sum(rate(tf_label_verification_total{result="rejected"}[30m]))
+            / clamp_min(sum(rate(tf_label_verification_total[30m])), 0.001) > 0.40
+        for: 30m
+        labels:
+          severity: warning
+          component: agent
+        annotations:
+          summary: "Grounding verifier is rejecting over 40% of generated labels"
+          description: "Rejection ratio {{ $value | humanizePercentage }}."
+
+      - alert: TaxonomyForgeJudgeScoreLow
+        expr: |
+          histogram_quantile(0.5, sum by (le) (rate(tf_judge_score_bucket[6h]))) < 0.50
+        for: 1h
+        labels:
+          severity: warning
+          component: agent
+        annotations:
+          summary: "Median LLM-as-judge coherence below 0.5"
+          description: "Median score {{ $value | printf \"%.2f\" }}. Generated labels are not describing their clusters."
+
+  # -------------------------------------------------------------- dependencies --
+  - name: taxonomyforge-dependencies
+    rules:
+      - alert: TaxonomyForgeCircuitBreakerOpen
+        expr: tf_circuit_breaker_state > 0.9
+        for: 5m
+        labels:
+          severity: critical
+          component: resilience
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.dependency }}"
+          description: "All calls to {{ $labels.dependency }} are being shed. The service degrades rather than fails, but the feature backed by it is off."
+
+      - alert: TaxonomyForgeRetryStorm
+        expr: sum by (dependency) (rate(tf_retries_total[5m])) > 5
+        for: 10m
+        labels:
+          severity: warning
+          component: resilience
+        annotations:
+          summary: "Retry storm against {{ $labels.dependency }}"
+          description: "{{ $value | printf \"%.1f\" }} retries/s. Retries are amplifying load on something already struggling."
+
+      - alert: TaxonomyForgeBulkheadSaturated
+        expr: max by (dependency) (tf_bulkhead_in_flight) >= 32
+        for: 10m
+        labels:
+          severity: warning
+          component: resilience
+        annotations:
+          summary: "Bulkhead for {{ $labels.dependency }} is saturated"
+          description: "Concurrency is pinned at the configured limit; new work is queueing behind it."
+
+      - alert: TaxonomyForgeEventPublishFailing
+        expr: |
+          sum(rate(tf_events_published_total{outcome="error"}[10m]))
+            / clamp_min(sum(rate(tf_events_published_total[10m])), 0.001) > 0.10
+        for: 10m
+        labels:
+          severity: critical
+          component: messaging
+        annotations:
+          summary: "Over 10% of domain events fail to publish"
+          description: "Events are buffering in the outbox. Sustained failure means downstream consumers are silently behind."
+
+      - alert: TaxonomyForgeCacheHitRateLow
+        # Not a correctness problem, but a cold cache turns cheap reads into
+        # full taxonomy loads and is usually the first sign of a bad TTL or a
+        # too-aggressive invalidation.
+        expr: |
+          sum(rate(tf_cache_total{result="hit"}[30m]))
+            / clamp_min(sum(rate(tf_cache_total[30m])), 0.001) < 0.30
+        for: 30m
+        labels:
+          severity: info
+          component: cache
+        annotations:
+          summary: "Cache hit rate below 30%"
+          description: "Hit rate {{ $value | humanizePercentage }}. Check TF_CACHE_TTL_SECONDS and the invalidation on promote."
