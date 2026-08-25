@@ -109,7 +109,7 @@ services:
     restart: unless-stopped
 
   kafka:
-    image: bitnami/kafka:3.7
+    image: soldevelo/kafka:3.7
     environment:
       # KRaft: no ZooKeeper, one combined controller+broker node.
       KAFKA_CFG_NODE_ID: "1"
